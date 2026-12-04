@@ -216,6 +216,118 @@ test('ansi snapshot: payload rebuilds the screen, refusal names the reason', () 
   assert.deepEqual(t.ansiSnapshot(), { ok: false, reason: 'margins' });
 });
 
+// What a renderer reads for one frame, call by call, in takeFrameView's form.
+function frameByCalls(t, full = false) {
+  if (t.syncPending()) return null;
+  const d = t.takeDamage();
+  full ||= d.full || d.scroll > 0;
+  const lines = full ? [...Array(t.rows).keys()] : d.lines.filter((y) => y < t.rows);
+  const c = t.cursor();
+  const shapes = ['block', 'underline', 'bar'];
+  return {
+    full, cols: t.cols, rows: t.rows, displayOffset: t.displayOffset, historyLength: t.historyLength, trimmedLines: t.trimmedLines,
+    modes: t.modes(), kittyFlags: t.kittyFlags(),
+    cursor: (c.visible ? 0x80000000 : 0) + c.line * 0x10000 + c.col,
+    style: shapes.indexOf(c.shape) | (c.blink ? 0x100 : 0) | (c.styled ? 0x200 : 0),
+    lines,
+    cells: lines.map((y) => Array.from(t.rowCells(y - t.displayOffset) ?? new Uint32Array(t.cols * 4))),
+  };
+}
+
+function frameByView(t, full = false, withCells = true) {
+  const w = t.takeFrameView(full, withCells);
+  if (!w) return null;
+  const n = w[11];
+  const stride = w[1] * 4;
+  const lines = Array.from(w.subarray(12, 12 + n));
+  if (!withCells) assert.equal(w.length, 12 + n);
+  return {
+    full: w[0] === 1, cols: w[1], rows: w[2], displayOffset: w[3], historyLength: w[4], trimmedLines: w[5] + w[6] * 2 ** 32,
+    modes: w[7], kittyFlags: w[8], cursor: w[9], style: w[10],
+    lines,
+    cells: withCells ? lines.map((_, k) => Array.from(w.subarray(12 + n + k * stride, 12 + n + (k + 1) * stride))) : undefined,
+  };
+}
+
+test('takeFrameView holds what the calls for a frame give, in one view', () => {
+  const [a, b] = [make({ cols: 20, rows: 5, scrollback: 3 }), make({ cols: 20, rows: 5, scrollback: 3 })];
+  const both = (data) => { a.write(data); b.write(data); };
+  const same = (full) => assert.deepEqual(frameByView(b, full), frameByCalls(a, full));
+  same();
+  both('\x1b[31m한x\x1b[m\r\nsecond\x1b[4 q');
+  same();
+  both('\r\nthird');
+  same();
+  same(true);
+  // Scrolling and trimming: the view moves (a full frame), lines leave the scrollback.
+  both('\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7');
+  for (const t of [a, b]) t.scrollDisplay(2);
+  same();
+  both('\x1b[?1h\x1b[?2004h');
+  same();
+  // A synchronized update holds the frame and keeps its damage.
+  both('\x1b[?2026hheld');
+  assert.equal(b.takeFrameView(), null);
+  assert.equal(a.syncPending(), true);
+  both('\x1b[?2026l');
+  same();
+  a.resize(30, 6);
+  b.resize(30, 6);
+  same();
+  const view = frameByView(b, true, false);
+  assert.equal(view.full, true);
+  assert.deepEqual(view.lines, [0, 1, 2, 3, 4, 5]);
+  a.dispose();
+  b.dispose();
+});
+
+// The events of a write, call by call and from takeEventsView.
+function eventsByCalls(t) {
+  const out = { replies: t.takeReplyList().map((r) => Array.from(r)), title: t.takeTitle(), bells: t.takeBells(), resets: t.takeResets(), modes: t.modes(), kittyFlags: t.kittyFlags(), writes: [], reads: [] };
+  for (let w; (w = t.takeClipboardWrite());) out.writes.push(w);
+  for (let r; (r = t.takeClipboardRead());) out.reads.push(r);
+  return out;
+}
+
+function eventsByView(t) {
+  const w = Array.from(t.takeEventsView());
+  const bytes = t.eventBytesView().slice();
+  const [bells, resets, modes, kittyFlags, replies, title, writes, reads] = w;
+  let at = 0;
+  const take = (len) => bytes.subarray(at, (at += len));
+  const decode = (b) => new TextDecoder().decode(b);
+  const out = { replies: [], title: null, bells, resets, modes, kittyFlags, writes: [], reads: [] };
+  for (let i = 0; i < replies; i++) out.replies.push(Array.from(take(w[8 + i])));
+  if (title !== 0xffffffff) out.title = decode(take(title));
+  for (let i = 0; i < writes; i++) {
+    const [selection, len] = w.slice(8 + replies + i * 2, 10 + replies + i * 2);
+    out.writes.push({ selection: String.fromCharCode(selection), text: decode(take(len)) });
+  }
+  for (let i = 0; i < reads; i++) out.reads.push(String.fromCharCode(w[8 + replies + writes * 2 + i]));
+  assert.equal(at, bytes.length);
+  return out;
+}
+
+test('takeEventsView holds what the take calls give, in one view', () => {
+  const [a, b] = [make(), make()];
+  const both = (data) => { a.write(data); b.write(data); };
+  assert.deepEqual(eventsByView(b), eventsByCalls(a));
+  for (const t of [a, b]) {
+    t.setClipboardAccess({ read: true, write: true });
+    t.setKittyKeyboard(true);
+  }
+  both('\x1b[c\x1b]0;tïtle\x07\x07\x07\x1b]52;c;aGk=\x07\x1b]52;p;7ZWc6riA\x07\x1b]52;p;?\x07\x1b]52;c;?\x07\x1b[?1h\x1b[>1u\x1b[6n');
+  const events = eventsByView(b);
+  assert.deepEqual(events, eventsByCalls(a));
+  assert.equal(events.replies.length, 2);
+  assert.deepEqual([events.title, events.bells, events.writes.length, events.reads], ['tïtle', 2, 2, ['p', 'c']]);
+  both('\x1bc\x1b]2;\x07');
+  assert.deepEqual(eventsByView(b), eventsByCalls(a));
+  assert.deepEqual(eventsByView(b), eventsByCalls(a));
+  a.dispose();
+  b.dispose();
+});
+
 test('host policy: colour queries and OSC 52 only with the host, in xterm.js reply format', () => {
   const t = make();
   t.write('\x1b]11;?\x07\x1b]52;c;aGk=\x07');

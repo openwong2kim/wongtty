@@ -188,6 +188,27 @@ export class Terminal {
    */
   setCursorDefault(shape: 'block' | 'underline' | 'bar', blink: boolean): void;
   takeDamage(): Damage;
+  /**
+   * What a renderer reads for one frame, in one call: `syncPending`, `takeDamage`, `rowCellsView` of each changed row,
+   * the cursor and the scroll position. A view into WebAssembly memory, valid only until the next call into any
+   * terminal; null while a synchronized update holds the picture (the damage is kept). The words are `[flags, cols,
+   * rows, displayOffset, historyLength, trimmedLines low 32 bits, high 32 bits, modes, kittyFlags, cursor, cursor
+   * style, line count]`, the changed viewport rows, then `rowCells` of each (zeros for a row out of range). Flag 1 is a
+   * full redraw: every row is listed (also when `full` is true). With `cells` false the cells are left out. The cursor
+   * is `line << 16 | col` with bit 31 set when visible; its style the shape (0 block, 1 underline, 2 bar), bit 8
+   * blinking and bit 9 set by the program.
+   */
+  takeFrameView(full?: boolean, cells?: boolean): Uint32Array | null;
+  /**
+   * `takeReplyList`, `takeTitle`, `takeBells`, `takeResets`, `modes`, `kittyFlags` and every `takeClipboardWrite` and
+   * `takeClipboardRead`, in one call. A view into WebAssembly memory like `takeFrameView`: `[bells, resets, modes,
+   * kittyFlags, reply count, title length (0xffffffff if unchanged), clipboard write count, clipboard read count]`,
+   * each reply's length, `[selection, length]` per clipboard write, then the selection per read (`c` or `p` char
+   * codes). The bytes they count are in `eventBytesView()`: the replies, the UTF-8 title and texts, in that order.
+   */
+  takeEventsView(): Uint32Array;
+  /** The bytes of the last `takeEventsView()`, valid like it. */
+  eventBytesView(): Uint8Array;
   /** Bytes to write back to the PTY (status reports, …). */
   takeReplies(): Uint8Array;
   /** The same replies one by one, in order: xterm.js fires one `onData` per reply. */
