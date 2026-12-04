@@ -137,16 +137,19 @@ impl ImageProgram {
         }
     }
 
-    /// Draws the layer; `texture` gives the texture of an image id (`None` skips its quads).
+    /// Draws the layer; `top` is how far below the surface's top the pane's top is (device px), `texture` gives the
+    /// texture of an image id (`None` skips its quads).
     pub fn draw(
         &self,
         gl: &Gl,
         layer: &ImageLayer,
+        top: f32,
         mut texture: impl FnMut(u32) -> Option<WebGlTexture>,
     ) {
         gl.use_program(Some(&self.program));
         gl.bind_vertex_array(Some(&self.vao));
-        gl.uniform1f(Some(&self.height), layer.height as f32);
+        // The placeholder counts CSS rows down from the pane's top, which is the surface's height above its bottom
+        gl.uniform1f(Some(&self.height), layer.height as f32 + top);
         gl.uniform1f(Some(&self.dpr), layer.dpr as f32);
         gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&self.buffers[2]));
         gl.active_texture(Gl::TEXTURE0);

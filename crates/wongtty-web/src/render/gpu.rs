@@ -5,8 +5,8 @@
 //! never attached. A pane draws its whole picture into it at its own size and hands the result to its own canvas
 //! on the page, which keeps the last frame without redrawing. Programs, buffers and atlas textures exist once; a
 //! pane keeps only its vertex data. A transferred frame is the whole surface, so the surface takes each pane's size;
-//! a copy reads only the pane's part, so there the surface keeps the largest size panes drew at, and panes of
-//! different sizes drawing in turn do not reallocate it for every frame.
+//! a copy reads only the pane's part, so there the surface keeps the largest size the panes that drew lately drew
+//! at, and panes of different sizes drawing in turn do not reallocate it for every frame.
 //!
 //! On a GPU, the frame is handed over without a copy: `transferToImageBitmap` on the `OffscreenCanvas` and
 //! `transferFromImageBitmap` into the pane's `bitmaprenderer` canvas ([`Present`]). Against `drawImage` into a 2D
@@ -225,6 +225,9 @@ struct Gpu {
     last_draw: f64,
     /// The next [`trim`] check while the surface is not idle long enough yet.
     trim_timeout: Option<Timeout>,
+    /// On the copy path, each pane's size (device px) at its last draw and when (`timer::now`), for the panes that
+    /// drew in the last [`COPY_TRIM_AFTER_MS`]: the surface keeps the largest width and height among them.
+    copy_sizes: Vec<(u32, u32, u32, f64)>,
 }
 
 thread_local! {
@@ -309,6 +312,7 @@ pub fn ensure(document: &Document) -> Result<(), JsValue> {
         draws: 0,
         last_draw: 0.0,
         trim_timeout: None,
+        copy_sizes: Vec::new(),
     };
     gpu.listen();
     gpu.build();
@@ -589,6 +593,8 @@ impl Gpu {
         let region = frame
             .region
             .map(|[x, y, w, h]| [x as i32, (frame.height - y - h) as i32, w as i32, h as i32]);
+        // How far below the surface's top the pane's top is, in device px
+        let mut top = 0;
         let scissor = if transfer {
             match region {
                 // The region is a frame of its own: the pane's picture, shifted so the region is all that is drawn
@@ -603,13 +609,23 @@ impl Gpu {
             }
             None
         } else {
-            // The copy reads a part of the surface, so the surface only grows: panes of other sizes drawing in turn
-            // would otherwise reallocate it for nearly every frame. The pane's picture takes its top left corner,
-            // and the part it draws is cleared first, as a new buffer would be.
-            let (w, h) = self.surface.size();
-            self.surface
-                .set_size(w.max(width as u32), h.max(height as u32));
-            let top = self.surface.size().1 as i32 - height;
+            // The copy reads a part of the surface, so the surface keeps the largest width and height of the panes
+            // that drew in the last few seconds: panes of other sizes drawing in turn would otherwise reallocate it
+            // for nearly every frame. A pane that got smaller does not hold it, and one that closed or stopped
+            // drawing holds it that long. The pane's picture takes its top left corner, and the part it draws is
+            // cleared first, as a new buffer would be.
+            let now = timer::now();
+            let pane = frame.pane;
+            self.copy_sizes
+                .retain(|s| s.0 != pane && now - s.3 < COPY_TRIM_AFTER_MS);
+            self.copy_sizes
+                .push((pane, width as u32, height as u32, now));
+            let (w, h) = self
+                .copy_sizes
+                .iter()
+                .fold((0, 0), |(w, h), s| (w.max(s.1), h.max(s.2)));
+            self.surface.set_size(w, h);
+            top = h as i32 - height;
             self.gl.viewport(0, top, width, height);
             Some(region.map_or([0, top, width, height], |[x, y, w, h]| [x, top + y, w, h]))
         };
@@ -637,7 +653,7 @@ impl Gpu {
             programs.rect.draw_cursor(&self.gl, frame.rects);
         }
         if let Some(program) = &programs.image {
-            self.draw_images(program, frame.pane, frame.images);
+            self.draw_images(program, frame.pane, frame.images, top as f32);
         }
         self.programs = Some(programs);
         if scissor.is_some() {
@@ -680,14 +696,15 @@ impl Gpu {
 
     /// Draws the pane's image layer, making textures for images it shows for the first time and dropping those of
     /// its images that went off screen.
-    fn draw_images(&mut self, program: &ImageProgram, pane: u32, layer: &ImageLayer) {
+    /// `top`: how far below the surface's top the pane's top is, in device px.
+    fn draw_images(&mut self, program: &ImageProgram, pane: u32, layer: &ImageLayer, top: f32) {
         for t in self.image_textures.iter_mut().filter(|t| t.pane == pane) {
             t.used = false;
         }
         if !layer.is_empty() {
             let max_size = atlas::max_texture_size();
             let (gl, textures) = (&self.gl, &mut self.image_textures);
-            program.draw(gl, layer, |id| {
+            program.draw(gl, layer, top, |id| {
                 if let Some(t) = textures.iter_mut().find(|t| t.id == id) {
                     t.pane = pane;
                     t.used = true;
