@@ -64,6 +64,7 @@ async function png(width, height, draw, header = '') {
 }
 
 let pair;
+let siblings = [];
 
 window.api = {
   sixel,
@@ -74,6 +75,8 @@ window.api = {
       pair.ox.dispose();
       pair.xt.dispose();
     }
+    for (const t of siblings) t.dispose();
+    siblings = [];
     document.body.replaceChildren();
     const make = () => document.body.appendChild(document.createElement('div'));
     const common = { cols: 30, rows: 8, fontFamily: 'Menlo, monospace', fontSize: 14, ...options };
@@ -93,6 +96,18 @@ window.api = {
     // The addon's sixel decoder is instantiated asynchronously
     await sleep(50);
     await frames();
+  },
+  /**
+   * Another wongtty terminal on the page, at its top right (in view, so it draws), which shares the renderer's
+   * surface; the next `setup` disposes it.
+   */
+  sibling(options) {
+    const t = new Terminal({ fontFamily: 'Menlo, monospace', fontSize: 14, ...options });
+    const container = document.body.appendChild(document.createElement('div'));
+    Object.assign(container.style, { position: 'absolute', top: '0', right: '0' });
+    t.open(container);
+    siblings.push(t);
+    return t;
   },
   async writeBoth(text) {
     const { ox, xt } = pair;

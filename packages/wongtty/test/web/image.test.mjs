@@ -155,6 +155,41 @@ test('storage limit evicts the oldest image first; its tiles show the placeholde
   assert.ok(r.pixels.compared > r.hidden.compared, 'the placeholder was drawn');
 });
 
+// On the copy path the shared surface keeps the height of a taller pane that drew, so the pane's picture sits lower
+// in it; the placeholder still counts CSS pixels from the pane's top
+test('evicted tiles show the same placeholder while a pane an odd number of pixels taller shares the surface', async (t) => {
+  const r = await inPage(async () => {
+    await api.setup({ cols: 60, rows: 30 }, { storageLimit: 0.5 });
+    const image = (c) => api.sixel(240, 200, () => c);
+    await api.image('sixel', image([100, 0, 0]), { prefix: '\x1b[1;1H' });
+    await api.image('sixel', image([0, 100, 0]), { prefix: '\x1b[1;31H' });
+    await api.image('sixel', image([0, 0, 100]), { prefix: '\x1b[15;1H' });
+    const debug = api.pair.ox._rendererDebug();
+    const height = debug.canvas.height;
+    let tall;
+    for (let rows = 30; rows < 40 && !tall; rows++) {
+      const t = api.sibling({ cols: 20, rows, fontSize: 16 });
+      const extra = t._rendererDebug().canvas.height - height;
+      if (extra > 0 && extra % 2 === 1) tall = { t, extra };
+      else t.dispose();
+    }
+    await new Promise((resolve) => tall.t.write('taller', resolve));
+    const pixels = await api.compare();
+    return {
+      present: debug.present,
+      extra: tall.extra,
+      surface: debug.gl.canvas.height === height + tall.extra,
+      pixels,
+      tall: tall.t._rendererDebug().draws > 0,
+    };
+  });
+  if (r.present !== 'copy') return t.skip(`panes present by ${r.present}`);
+  assert.equal(r.extra % 2, 1);
+  assert.deepEqual([r.surface, r.tall], [true, true], 'the taller pane drew, and the surface took its height');
+  assert.ok(r.pixels.compared > 0);
+  assert.equal(r.pixels.off, 0, `placeholder and images (largest difference ${r.pixels.max})`);
+});
+
 test('DA1, XTSMGRAPHICS, the size reports and ReportCellSize answer like the addon', async () => {
   const r = await inPage(async () => {
     await api.setup({}, { pixelLimit: 1000000 });

@@ -4,7 +4,9 @@
 //! so the page keeps one, on an `OffscreenCanvas` when the browser has one with WebGL2, else on a canvas that is
 //! never attached. A pane draws its whole picture into it at its own size and hands the result to its own canvas
 //! on the page, which keeps the last frame without redrawing. Programs, buffers and atlas textures exist once; a
-//! pane keeps only its vertex data.
+//! pane keeps only its vertex data. A transferred frame is the whole surface, so the surface takes each pane's size;
+//! a copy reads only the pane's part, so there the surface keeps the largest size the panes that drew lately drew
+//! at, and panes of different sizes drawing in turn do not reallocate it for every frame.
 //!
 //! On a GPU, the frame is handed over without a copy: `transferToImageBitmap` on the `OffscreenCanvas` and
 //! `transferFromImageBitmap` into the pane's `bitmaprenderer` canvas ([`Present`]). Against `drawImage` into a 2D
@@ -223,6 +225,9 @@ struct Gpu {
     last_draw: f64,
     /// The next [`trim`] check while the surface is not idle long enough yet.
     trim_timeout: Option<Timeout>,
+    /// On the copy path, each pane's size (device px) at its last draw and when (`timer::now`), for the panes that
+    /// drew in the last [`COPY_TRIM_AFTER_MS`]: the surface keeps the largest width and height among them.
+    copy_sizes: Vec<(u32, u32, u32, f64)>,
 }
 
 thread_local! {
@@ -307,6 +312,7 @@ pub fn ensure(document: &Document) -> Result<(), JsValue> {
         draws: 0,
         last_draw: 0.0,
         trim_timeout: None,
+        copy_sizes: Vec::new(),
     };
     gpu.listen();
     gpu.build();
@@ -587,24 +593,50 @@ impl Gpu {
         let region = frame
             .region
             .map(|[x, y, w, h]| [x as i32, (frame.height - y - h) as i32, w as i32, h as i32]);
-        match region {
-            // The region is a frame of its own: the pane's picture, shifted so the region is all that is drawn
-            Some([x, y, w, h]) if transfer => {
-                self.surface.set_size(w as u32, h as u32);
-                self.gl.viewport(-x, -y, width, height);
+        // How far below the surface's top the pane's top is, in device px
+        let mut top = 0;
+        let scissor = if transfer {
+            match region {
+                // The region is a frame of its own: the pane's picture, shifted so the region is all that is drawn
+                Some([x, y, w, h]) => {
+                    self.surface.set_size(w as u32, h as u32);
+                    self.gl.viewport(-x, -y, width, height);
+                }
+                None => {
+                    self.surface.set_size(width as u32, height as u32);
+                    self.gl.viewport(0, 0, width, height);
+                }
             }
-            _ => {
-                self.surface.set_size(width as u32, height as u32);
-                self.gl.viewport(0, 0, width, height);
-            }
-        }
+            None
+        } else {
+            // The copy reads a part of the surface, so the surface keeps the largest width and height of the panes
+            // that drew in the last few seconds: panes of other sizes drawing in turn would otherwise reallocate it
+            // for nearly every frame. A pane that got smaller does not hold it, and one that closed or stopped
+            // drawing holds it that long. The pane's picture takes its top left corner, and the part it draws is
+            // cleared first, as a new buffer would be.
+            let now = timer::now();
+            let pane = frame.pane;
+            self.copy_sizes
+                .retain(|s| s.0 != pane && now - s.3 < COPY_TRIM_AFTER_MS);
+            self.copy_sizes
+                .push((pane, width as u32, height as u32, now));
+            let (w, h) = self
+                .copy_sizes
+                .iter()
+                .fold((0, 0), |(w, h), s| (w.max(s.1), h.max(s.2)));
+            self.surface.set_size(w, h);
+            top = h as i32 - height;
+            self.gl.viewport(0, top, width, height);
+            Some(region.map_or([0, top, width, height], |[x, y, w, h]| [x, top + y, w, h]))
+        };
         let Some(programs) = self.programs.take() else {
             return false;
         };
-        let scissor = region.filter(|_| !transfer);
         if let Some([x, y, w, h]) = scissor {
             self.gl.enable(Gl::SCISSOR_TEST);
             self.gl.scissor(x, y, w, h);
+            self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            self.gl.clear(Gl::COLOR_BUFFER_BIT);
         }
         programs.rect.draw_backgrounds(&self.gl, frame.rects);
         if let Some(atlas) = frame.glyphs.atlas().cloned() {
@@ -621,7 +653,7 @@ impl Gpu {
             programs.rect.draw_cursor(&self.gl, frame.rects);
         }
         if let Some(program) = &programs.image {
-            self.draw_images(program, frame.pane, frame.images);
+            self.draw_images(program, frame.pane, frame.images, top as f32);
         }
         self.programs = Some(programs);
         if scissor.is_some() {
@@ -645,18 +677,15 @@ impl Gpu {
         };
         // The frame replaces the canvas's last one
         let _ = ctx.set_global_composite_operation("copy");
-        let _ = match (&self.surface, frame.region) {
-            (Surface::Offscreen(canvas), None) => {
-                ctx.draw_image_with_offscreen_canvas(canvas, 0.0, 0.0)
-            }
-            (Surface::Element(canvas), None) => {
-                ctx.draw_image_with_html_canvas_element(canvas, 0.0, 0.0)
-            }
-            (Surface::Offscreen(canvas), Some([x, y, w, h])) => ctx
+        let [x, y, w, h] = frame
+            .region
+            .unwrap_or([0.0, 0.0, frame.width, frame.height]);
+        let _ = match &self.surface {
+            Surface::Offscreen(canvas) => ctx
                 .draw_image_with_offscreen_canvas_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
                     canvas, x, y, w, h, 0.0, 0.0, w, h,
                 ),
-            (Surface::Element(canvas), Some([x, y, w, h])) => ctx
+            Surface::Element(canvas) => ctx
                 .draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
                     canvas, x, y, w, h, 0.0, 0.0, w, h,
                 ),
@@ -667,14 +696,15 @@ impl Gpu {
 
     /// Draws the pane's image layer, making textures for images it shows for the first time and dropping those of
     /// its images that went off screen.
-    fn draw_images(&mut self, program: &ImageProgram, pane: u32, layer: &ImageLayer) {
+    /// `top`: how far below the surface's top the pane's top is, in device px.
+    fn draw_images(&mut self, program: &ImageProgram, pane: u32, layer: &ImageLayer, top: f32) {
         for t in self.image_textures.iter_mut().filter(|t| t.pane == pane) {
             t.used = false;
         }
         if !layer.is_empty() {
             let max_size = atlas::max_texture_size();
             let (gl, textures) = (&self.gl, &mut self.image_textures);
-            program.draw(gl, layer, |id| {
+            program.draw(gl, layer, top, |id| {
                 if let Some(t) = textures.iter_mut().find(|t| t.id == id) {
                     t.pane = pane;
                     t.used = true;

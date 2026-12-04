@@ -92,6 +92,118 @@ test('on the copy path too, the shared surface shrinks to a pixel once every pan
   assert.deepEqual(r, { present: 'copy', drawn: r.drawn, busy: r.drawn, paused: r.drawn, idle: '1x1', kept: 0, grown: r.drawn, redrawn: true });
 });
 
+// The copy reads only the pane's part of the shared surface, so there the surface keeps the largest size panes drew
+// at: panes of different sizes drawing in turn must not reallocate it (a reallocation per frame cost an Electron
+// window with four mixed-size panes ~48 ms/s in the size setters alone)
+test('on the copy path, panes of different sizes drawing in turn do not resize the shared surface, and show what they show alone', async (t) => {
+  const r = await inPage(async ([text, framesSrc]) => {
+    const frames = eval(framesSrc);
+    const a = new T.Pane(30, 4, { cursorBlink: true });
+    a.focus(true);
+    await a.write(text);
+    const alone = await a.layered();
+    // Taller and narrower, then wider and shorter: the surface grows to the larger of each
+    const b = new T.Pane(12, 10);
+    const c = new T.Pane(50, 2);
+    await b.write(text);
+    await c.write(text);
+    await frames(2);
+    const surface = a.debug.gl.canvas;
+    let sets = 0;
+    const proto = Object.getPrototypeOf(surface);
+    for (const key of ['width', 'height']) {
+      const d = Object.getOwnPropertyDescriptor(proto, key);
+      Object.defineProperty(surface, key, { configurable: true, get() { return d.get.call(this); }, set(v) { sets++; d.set.call(this, v); } });
+    }
+    for (let i = 0; i < 6; i++) {
+      for (const p of [a, b, c]) await p.write(`\r${i}`);
+      await frames(1);
+    }
+    const draws = [a, b, c].map((p) => p.debug.draws);
+    await a.write(`\x1bc${text}`);
+    const mixed = await a.layered();
+    const canvases = [a, b, c].map((p) => p.debug.canvas);
+    const out = {
+      present: a.debug.present,
+      sets,
+      drewInTurn: draws.every((n) => n >= 6),
+      surface: [surface.width, surface.height].join('x'),
+      largest: [Math.max(...canvases.map((v) => v.width)), Math.max(...canvases.map((v) => v.height))].join('x'),
+      diff: [T.diff(alone.canvas, mixed.canvas), T.diff(alone.shown, mixed.shown)],
+    };
+    for (const p of [a, b, c]) p.dispose();
+    return out;
+  }, [TEXT, FRAMES]);
+  if (r.present !== 'copy') return t.skip(`panes present by ${r.present}`);
+  assert.deepEqual(r, { present: 'copy', sets: 0, drewInTurn: true, surface: r.largest, largest: r.largest, diff: [0, 0] });
+});
+
+// The part of the surface a pane draws is cleared first: with a transparent background, what a larger pane drew
+// there would otherwise show through
+test('on the copy path, a pane with a transparent background shows nothing a larger pane drew before it', async (t) => {
+  const r = await inPage(async ([text, framesSrc]) => {
+    const frames = eval(framesSrc);
+    const a = new T.Pane(20, 3, { allowTransparency: true, theme: { background: '#00000000' } });
+    await a.write(text);
+    const alone = await a.pixels();
+    const b = new T.Pane(40, 8, { theme: { background: '#ff0000' } });
+    await b.write(text);
+    await frames(2);
+    await a.write(`\x1bc${text}`);
+    const mixed = await a.pixels();
+    let clear = 0;
+    for (let i = 3; i < alone.length; i += 4) if (alone[i] === 0) clear++;
+    const out = { present: a.debug.present, clear: clear > 0, diff: T.diff(alone, mixed), drew: b.debug.draws > 0 };
+    a.dispose();
+    b.dispose();
+    return out;
+  }, [TEXT, FRAMES]);
+  if (r.present !== 'copy') return t.skip(`panes present by ${r.present}`);
+  assert.deepEqual(r, { present: 'copy', clear: true, diff: 0, drew: true });
+});
+
+// The surface keeps only what the panes that drew in the last five seconds need: a pane that got smaller lets it
+// shrink at once, one that stopped drawing (or closed) five seconds after its last draw (its redraw into a fresh
+// canvas a second after it idles is one)
+test('on the copy path, the shared surface shrinks to the panes still drawing', async (t) => {
+  const r = await inPage(async ([text, framesSrc]) => {
+    const frames = eval(framesSrc);
+    const a = new T.Pane(30, 4);
+    const b = new T.Pane(50, 12);
+    await a.write(text);
+    await b.write(text);
+    await frames(2);
+    const surface = a.debug.gl.canvas;
+    const size = (c) => [c.width, c.height].join('x');
+    const both = size(surface);
+    const large = size(b.debug.canvas);
+    b.term.resize(40, 10);
+    await b.write('\r.');
+    await frames(2);
+    const smaller = size(surface);
+    const resized = size(b.debug.canvas);
+    // a keeps drawing, b no longer does
+    const start = performance.now();
+    for (let i = 0; performance.now() - start < 7500; i++) {
+      await T.sleep(200);
+      await a.write(`\r${i}`);
+      await frames(1);
+    }
+    const out = {
+      present: a.debug.present,
+      both: both === large,
+      smaller: smaller === resized,
+      after: size(surface),
+      a: size(a.debug.canvas),
+    };
+    a.dispose();
+    b.dispose();
+    return out;
+  }, [TEXT, FRAMES]);
+  if (r.present !== 'copy') return t.skip(`panes present by ${r.present}`);
+  assert.deepEqual(r, { present: 'copy', both: true, smaller: true, after: r.a, a: r.a });
+});
+
 test('a pane that takes no room right after it drew still lets the shared surface shrink', async () => {
   const r = await inPage(async ([text, framesSrc]) => {
     const frames = eval(framesSrc);
