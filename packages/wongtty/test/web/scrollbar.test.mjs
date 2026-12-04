@@ -171,12 +171,16 @@ test('the scrollbar next to xterm.js', { timeout: 120000 }, async (t) => {
         }
         return out;
       });
-      assert.deepEqual(r.idle, [], 'frames with nothing new write nothing');
-      assert.deepEqual(r.scrolled, ['slider top'], 'a scroll moves the slider only');
+      // One check, so a failure shows the style writes and the hide timers together. Before, every render wrote all
+      // seven styles and set a 500 ms timer (41 of each here while streaming). Now idle frames write nothing, a scroll
+      // moves the slider only, and one timer waits for the moved deadline (a second when the first fires before it).
+      assert.deepEqual({
+        idle: r.idle,
+        scrolled: r.scrolled,
+        barWritesWhileStreaming: r.streamed.filter((w) => !w.startsWith('slider ')),
+        hideTimers: r.hideTimers >= 1 && r.hideTimers <= 2 ? '1 or 2' : r.hideTimers,
+      }, { idle: [], scrolled: ['slider top'], barWritesWhileStreaming: [], hideTimers: '1 or 2' });
       assert.ok(r.streamed.length > 0, 'the stream moved the slider');
-      assert.deepEqual(r.streamed.filter((w) => !w.startsWith('slider ')), [], 'the bar itself is not written again');
-      // A 500 ms timer per frame before (21); now one for the scroll, which waits again for the moved deadline.
-      assert.ok(r.hideTimers >= 1 && r.hideTimers <= 2, `hide timers set: ${r.hideTimers}`);
       assert.deepEqual(r.after, ['xterm-visible xterm-scrollbar xterm-vertical', 'xterm-invisible xterm-scrollbar xterm-vertical xterm-fade'], 'it fades 500 ms after the last scroll');
     });
 
