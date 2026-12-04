@@ -77,24 +77,21 @@ extern "C" {
     /// A synchronized update (`CSI ? 2026 h`) is open: its output is applied, frames wait until it ends.
     #[wasm_bindgen(method, catch, js_name = syncPending)]
     pub fn sync_pending(this: &Engine) -> Result<bool, JsValue>;
-    #[wasm_bindgen(method, catch, js_name = takeDamage)]
-    fn take_damage_js(this: &Engine) -> Result<JsValue, JsValue>;
-    /// An array of `Uint8Array`, one per reply.
-    #[wasm_bindgen(method, catch, js_name = takeReplyList)]
-    pub fn take_reply_list(this: &Engine) -> Result<Array, JsValue>;
-    #[wasm_bindgen(method, catch, js_name = takeTitle)]
-    pub fn take_title(this: &Engine) -> Result<Option<String>, JsValue>;
-    #[wasm_bindgen(method, catch, js_name = takeBells)]
-    pub fn take_bells(this: &Engine) -> Result<u32, JsValue>;
-    #[wasm_bindgen(method, catch, js_name = takeResets)]
-    pub fn take_resets(this: &Engine) -> Result<u32, JsValue>;
+    /// One frame in one call: a view valid until the next call into the engine, `None` during a synchronized update.
+    #[wasm_bindgen(method, catch, js_name = takeFrameView)]
+    fn take_frame_view(
+        this: &Engine,
+        full: bool,
+        cells: bool,
+    ) -> Result<Option<Uint32Array>, JsValue>;
+    /// The events since the last call in one call, as words; their texts are in `event_bytes_view`.
+    #[wasm_bindgen(method, catch, js_name = takeEventsView)]
+    fn take_events_view(this: &Engine) -> Result<Uint32Array, JsValue>;
+    #[wasm_bindgen(method, catch, js_name = eventBytesView)]
+    fn event_bytes_view(this: &Engine) -> Result<Uint8Array, JsValue>;
     /// `{ read?: boolean, write?: boolean }`.
     #[wasm_bindgen(method, catch, js_name = setClipboardAccess)]
     pub fn set_clipboard_access(this: &Engine, access: &Object) -> Result<(), JsValue>;
-    #[wasm_bindgen(method, catch, js_name = takeClipboardWrite)]
-    fn take_clipboard_write_js(this: &Engine) -> Result<JsValue, JsValue>;
-    #[wasm_bindgen(method, catch, js_name = takeClipboardRead)]
-    pub fn take_clipboard_read(this: &Engine) -> Result<Option<String>, JsValue>;
     #[wasm_bindgen(method, catch, js_name = replyClipboard)]
     pub fn reply_clipboard(this: &Engine, selection: &str, text: &str) -> Result<bool, JsValue>;
     /// 259 colours (0xRRGGBB): palette 0–255, foreground, background, cursor; `null` stops answering OSC 4/10/11/12.
@@ -452,113 +449,124 @@ impl LocalEngineView {
 
 impl EngineView for LocalEngineView {
     fn take_events(&mut self) -> Events {
-        let e = &self.engine;
+        let Ok(words) = self.engine.take_events_view().map(|view| view.to_vec()) else {
+            return Events::default();
+        };
+        let Some(&[bells, resets, modes, kitty_flags, replies, title, writes, reads]) =
+            words.get(..EVENTS_HEADER)
+        else {
+            return Events::default();
+        };
+        let (replies, writes, reads) = (replies as usize, writes as usize, reads as usize);
+        let lens = words.get(EVENTS_HEADER..).unwrap_or_default();
+        let (lens, rest) = lens.split_at(replies.min(lens.len()));
+        let (written, rest) = rest.split_at((writes * 2).min(rest.len()));
         let mut events = Events {
-            replies: e
-                .take_reply_list()
-                .map(|list| {
-                    list.iter()
-                        .filter_map(|r| r.dyn_into::<Uint8Array>().ok())
-                        .map(|r| r.to_vec())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            title: e.take_title().ok().flatten(),
-            bells: e.take_bells().unwrap_or(0),
-            resets: e.take_resets().unwrap_or(0),
-            modes: e.modes().unwrap_or(0),
-            kitty_flags: e.kitty_flags().unwrap_or(0),
+            bells,
+            resets,
+            modes,
+            kitty_flags,
+            clipboard_reads: rest
+                .iter()
+                .take(reads)
+                .map(|&c| selection_char(c))
+                .collect(),
             ..Events::default()
         };
-        while let Ok(write) = e.take_clipboard_write_js() {
-            if write.is_null() || write.is_undefined() {
-                break;
-            }
-            events.clipboard_writes.push(ClipboardWrite {
-                selection: selection_char(&get(&write, "selection")),
-                text: get(&write, "text").as_string().unwrap_or_default(),
-            });
+        // The texts are fetched only when there are any.
+        if replies == 0 && title == u32::MAX && writes == 0 {
+            return events;
         }
-        while let Ok(Some(selection)) = e.take_clipboard_read() {
-            events
-                .clipboard_reads
-                .push(selection_char(&JsValue::from(selection)));
+        let bytes = self
+            .engine
+            .event_bytes_view()
+            .map(|view| view.to_vec())
+            .unwrap_or_default();
+        let mut bytes = bytes.as_slice();
+        events.replies = lens
+            .iter()
+            .map(|&n| take_bytes(&mut bytes, n).to_vec())
+            .collect();
+        if title != u32::MAX {
+            events.title =
+                Some(String::from_utf8_lossy(take_bytes(&mut bytes, title)).into_owned());
+        }
+        for write in written.chunks_exact(2) {
+            events.clipboard_writes.push(ClipboardWrite {
+                selection: selection_char(write[0]),
+                text: String::from_utf8_lossy(take_bytes(&mut bytes, write[1])).into_owned(),
+            });
         }
         events
     }
 
     fn take_frame(&mut self) -> Option<Frame> {
+        // While the view is scrolled into the host's lines, its rows are read one by one below.
+        let into_host = self.remote.as_deref().is_some_and(|r| r.extra.get() > 0);
         let e = &self.engine;
-        if e.sync_pending().unwrap_or(false) {
+        // A crash throws from the call that hit it and the engine starts over: ask the new one for everything.
+        let view = match e.take_frame_view(self.full || into_host, !into_host) {
+            Ok(view) => view,
+            Err(_) => e.take_frame_view(true, !into_host).ok().flatten(),
+        }?;
+        let mut words = view.to_vec();
+        let &[flags, cols, rows, offset, history, trimmed_low, trimmed_high, modes, kitty_flags, cursor, style, count] =
+            words.get(..FRAME_HEADER)?
+        else {
             return None;
-        }
-        let (cols, rows) = (e.cols(), e.rows());
-        let display_offset = self.display_offset();
-        // Rows above this engine line are the host's (viewport-only mode).
-        let local_top = -(e.history_length() as i32);
-        let remote = self.remote.as_deref().filter(|r| r.visible_lines() > 0);
-        let damage = e.take_damage_js().unwrap_or(JsValue::NULL);
-        // Engine damage counts rows from the engine's own view, which stops at its oldest line.
-        let full = self.full
-            || remote.is_some_and(|r| r.extra.get() > 0)
-            || damage.is_null()
-            || get(&damage, "full").is_truthy()
-            || get(&damage, "scroll").as_f64().unwrap_or(0.0) > 0.0;
-        self.full = false;
-        let lines: Vec<u32> = if full {
-            (0..rows).collect()
-        } else {
-            Array::from(&get(&damage, "lines"))
-                .iter()
-                .filter_map(|y| y.as_f64())
-                .map(|y| y as u32)
-                .filter(|&y| y < rows)
-                .collect()
         };
-        let stride = cols as usize * 4;
-        let mut cells = vec![0; lines.len() * stride];
-        let mut extras = HashMap::new();
+        let lines = words
+            .get(FRAME_HEADER..FRAME_HEADER + count as usize)?
+            .to_vec();
+        self.full = false;
+        let display_offset = offset + self.remote.as_ref().map_or(0, |r| r.extra.get());
+        let remote = self.remote.as_deref().filter(|r| r.visible_lines() > 0);
         if let Some(r) = remote {
-            r.viewed(display_offset, e.history_length(), rows);
+            r.viewed(display_offset, history, rows);
         }
-        for (k, &y) in lines.iter().enumerate() {
-            let line = y as i32 - display_offset as i32;
-            let row = &mut cells[k * stride..(k + 1) * stride];
-            if let Some(r) = remote.filter(|_| line < local_top) {
-                // Host line `v`: the fetched row, or a blank placeholder until it comes.
-                let v = (i64::from(r.lines) + i64::from(line) - i64::from(local_top)) as u32;
-                match r.row(v) {
-                    Some(fetched) => {
-                        fetched.copy_cells(row);
-                        if !fetched.extras.is_empty() {
-                            extras.insert(y, fetched.extras.clone());
+        let stride = cols as usize * 4;
+        let mut extras = HashMap::new();
+        let cells = if into_host {
+            let mut cells = vec![0; lines.len() * stride];
+            // Rows above this engine line are the host's.
+            let local_top = -(history as i32);
+            for (k, &y) in lines.iter().enumerate() {
+                let line = y as i32 - display_offset as i32;
+                let row = &mut cells[k * stride..(k + 1) * stride];
+                if let Some(r) = remote.filter(|_| line < local_top) {
+                    // Host line `v`: the fetched row, or a blank placeholder until it comes.
+                    let v = (i64::from(r.lines) + i64::from(line) - i64::from(local_top)) as u32;
+                    match r.row(v) {
+                        Some(fetched) => {
+                            fetched.copy_cells(row);
+                            if !fetched.extras.is_empty() {
+                                extras.insert(y, fetched.extras.clone());
+                            }
+                        }
+                        None => {
+                            blank_row(row);
+                            r.want(v, v + 1);
                         }
                     }
-                    None => {
-                        blank_row(row);
-                        r.want(v, v + 1);
-                    }
+                    continue;
                 }
-                continue;
+                let Ok(Some(view)) = e.row_cells_view(line) else {
+                    continue;
+                };
+                let n = (view.length() as usize).min(stride);
+                view.subarray(0, n as u32).copy_to(&mut row[..n]);
+                row_extras(e, y, line, row, &mut extras);
             }
-            let Ok(Some(view)) = e.row_cells_view(line) else {
-                continue;
-            };
-            let n = (view.length() as usize).min(stride);
-            view.subarray(0, n as u32).copy_to(&mut row[..n]);
-            if row.chunks_exact(4).any(|cell| cell[3] & attr::EXTRAS != 0) {
-                extras.insert(
-                    y,
-                    parse_extras(&e.row_extras(line).unwrap_or(JsValue::NULL)),
-                );
+            cells
+        } else {
+            let mut cells = words.split_off(FRAME_HEADER + lines.len());
+            cells.resize(lines.len() * stride, 0);
+            for (&y, row) in lines.iter().zip(cells.chunks_exact(stride.max(1))) {
+                row_extras(e, y, y as i32 - display_offset as i32, row, &mut extras);
             }
-            if row.chunks_exact(4).any(|cell| cell[3] & attr::IMAGE != 0) {
-                if let Ok(Some(cells)) = e.row_images(line) {
-                    add_images(extras.entry(y).or_default(), &cells.to_vec());
-                }
-            }
-        }
-        let mut cursor = self.cursor();
+            cells
+        };
+        let mut cursor = unpack_cursor(cursor, style);
         cursor.line += display_offset as i32;
         if cursor.line >= rows as i32 {
             cursor.visible = false;
@@ -566,17 +574,69 @@ impl EngineView for LocalEngineView {
         Some(Frame {
             cols,
             rows,
-            full,
+            full: flags & 1 != 0,
             lines,
             cells,
             extras,
             cursor,
             display_offset,
-            history_length: self.history_length(),
-            trimmed_lines: self.trimmed_lines(),
-            modes: e.modes().unwrap_or(0),
-            kitty_flags: e.kitty_flags().unwrap_or(0),
+            history_length: history + self.remote_lines(),
+            trimmed_lines: match &self.remote {
+                Some(r) => r.trimmed,
+                None => (u64::from(trimmed_high) << 32 | u64::from(trimmed_low)) as f64,
+            },
+            modes,
+            kitty_flags,
         })
+    }
+}
+
+/// Words before the reply lengths in `takeEventsView`.
+const EVENTS_HEADER: usize = 8;
+/// Words before the changed rows in `takeFrameView`.
+const FRAME_HEADER: usize = 12;
+
+/// The next `len` bytes of `bytes`.
+fn take_bytes<'a>(bytes: &mut &'a [u8], len: u32) -> &'a [u8] {
+    let (head, rest) = bytes.split_at((len as usize).min(bytes.len()));
+    *bytes = rest;
+    head
+}
+
+/// Combining marks, underline colours, links and image tiles of engine `line`, shown on viewport row `y`.
+fn row_extras(
+    e: &Engine,
+    y: u32,
+    line: i32,
+    row: &[u32],
+    extras: &mut HashMap<u32, Vec<CellExtra>>,
+) {
+    if row.chunks_exact(4).any(|cell| cell[3] & attr::EXTRAS != 0) {
+        extras.insert(
+            y,
+            parse_extras(&e.row_extras(line).unwrap_or(JsValue::NULL)),
+        );
+    }
+    if row.chunks_exact(4).any(|cell| cell[3] & attr::IMAGE != 0) {
+        if let Ok(Some(cells)) = e.row_images(line) {
+            add_images(extras.entry(y).or_default(), &cells.to_vec());
+        }
+    }
+}
+
+/// The cursor and its style words of the engine binding (`takeFrameView`).
+fn unpack_cursor(cursor: u32, style: u32) -> Cursor {
+    Cursor {
+        line: ((cursor >> 16) & 0x7fff) as i32,
+        col: cursor & 0xffff,
+        visible: cursor >> 31 == 1,
+        shape: match style & 0xff {
+            1 => CursorShape::Underline,
+            2 => CursorShape::Bar,
+            _ => CursorShape::Block,
+        },
+        blink: (style >> 8) & 1 == 1,
+        styled: (style >> 9) & 1 == 1,
     }
 }
 
@@ -669,8 +729,8 @@ pub(crate) fn get(target: &JsValue, key: &str) -> JsValue {
     Reflect::get(target, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
 }
 
-fn selection_char(value: &JsValue) -> char {
-    if value.as_string().as_deref() == Some("p") {
+fn selection_char(byte: u32) -> char {
+    if byte == u32::from(b'p') {
         'p'
     } else {
         'c'

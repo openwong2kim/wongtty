@@ -110,7 +110,7 @@ fn set_out(bytes: Vec<u8>) -> u32 {
 /// ABI version of these exports; bump on any incompatible change.
 #[no_mangle]
 pub extern "C" fn wongtty_abi() -> u32 {
-    15
+    16
 }
 
 #[no_mangle]
@@ -269,10 +269,12 @@ pub extern "C" fn wongtty_cell_text(h: u32, line: i32, col: u32) -> i32 {
 /// `line << 16 | col`, with bit 31 set when the cursor is visible.
 #[no_mangle]
 pub extern "C" fn wongtty_cursor(h: u32) -> u32 {
-    with(h, 0, |t| {
-        let c = t.cursor();
-        (c.visible as u32) << 31 | (c.line as u32) << 16 | c.col as u32
-    })
+    with(h, 0, |t| cursor_word(t))
+}
+
+fn cursor_word(t: &Engine) -> u32 {
+    let c = t.cursor();
+    (c.visible as u32) << 31 | (c.line as u32) << 16 | c.col as u32
 }
 
 /// The host's cursor style (shape 0 block, 1 underline, 2 bar; `blinking` 1), reported until the program sets one
@@ -290,15 +292,17 @@ pub extern "C" fn wongtty_set_cursor_default(h: u32, shape: u32, blinking: u32) 
 /// Cursor shape (0 block, 1 underline, 2 bar), with bit 8 set when blinking and bit 9 when the program set the style.
 #[no_mangle]
 pub extern "C" fn wongtty_cursor_style(h: u32) -> u32 {
-    with(h, 0, |t| {
-        let c = t.cursor();
-        let shape = match c.shape {
-            CursorShape::Block => 0,
-            CursorShape::Underline => 1,
-            CursorShape::Bar => 2,
-        };
-        (c.styled as u32) << 9 | (c.blinking as u32) << 8 | shape
-    })
+    with(h, 0, |t| cursor_style_word(t))
+}
+
+fn cursor_style_word(t: &Engine) -> u32 {
+    let c = t.cursor();
+    let shape = match c.shape {
+        CursorShape::Block => 0,
+        CursorShape::Underline => 1,
+        CursorShape::Bar => 2,
+    };
+    (c.styled as u32) << 9 | (c.blinking as u32) << 8 | shape
 }
 
 #[no_mangle]
@@ -406,6 +410,103 @@ pub extern "C" fn wongtty_take_damage(h: u32) -> i32 {
             out.extend(lines.into_iter().map(u32::from));
             out.len() as i32 - 1
         }),
+    })
+}
+
+/// What a renderer reads for one frame, in one call: returns the number of words in OUT32, or -1 while a synchronized
+/// update holds the picture (the damage is then kept). OUT32 holds
+/// `[flags, cols, rows, display_offset, history_len, trimmed_lines low, trimmed_lines high, modes, kitty_flags,
+/// cursor, cursor style, line count]`, the changed viewport rows, then `[ch, fg, bg, attrs]` × cols for each of them
+/// (zeros for a row out of range). Flag 1 is a full redraw: every row is listed, as also when `request` has bit 0 set.
+/// With `request` bit 1 set the cells are left out. Cursor words as `wongtty_cursor` and `wongtty_cursor_style`.
+#[no_mangle]
+pub extern "C" fn wongtty_take_frame(h: u32, request: u32) -> i32 {
+    with(h, -1, |t| {
+        if t.sync_pending() {
+            return -1;
+        }
+        let (cols, rows) = (u32::from(t.cols()), u32::from(t.rows()));
+        let (full, lines) = match t.take_damage() {
+            Damage::Lines { scroll: 0, lines } if request & 1 == 0 => (
+                false,
+                lines
+                    .into_iter()
+                    .map(u32::from)
+                    .filter(|&y| y < rows)
+                    .collect(),
+            ),
+            _ => (true, (0..rows).collect::<Vec<u32>>()),
+        };
+        let offset = t.display_offset() as i32;
+        let trimmed = t.trimmed_lines();
+        OUT32.with_borrow_mut(|out| {
+            out.clear();
+            out.extend_from_slice(&[
+                full as u32,
+                cols,
+                rows,
+                offset as u32,
+                t.history_len() as u32,
+                trimmed as u32,
+                (trimmed >> 32) as u32,
+                t.modes(),
+                u32::from(t.kitty_flags()),
+                cursor_word(t),
+                cursor_style_word(t),
+                lines.len() as u32,
+            ]);
+            out.extend_from_slice(&lines);
+            if request & 2 == 0 {
+                let stride = cols as usize * 4;
+                let mut row = Vec::with_capacity(stride);
+                for &y in &lines {
+                    if !t.row_packed(y as i32 - offset, &mut row) {
+                        row.clear();
+                    }
+                    row.resize(stride, 0);
+                    out.extend_from_slice(&row);
+                }
+            }
+            out.len() as i32
+        })
+    })
+}
+
+/// What the program asked of the host since the last call, in one call: `wongtty_take_reply_list`, `_take_title`,
+/// `_take_bells`, `_take_resets`, `_modes`, `_kitty_flags` and every `_take_clipboard_write` and `_take_clipboard_read`.
+/// Returns the number of words in OUT32: `[bells, resets, modes, kitty_flags, reply count, title length (or
+/// u32::MAX if unchanged), clipboard write count, clipboard read count]`, each reply's length, `[selection byte,
+/// length]` per clipboard write, then the selection byte per read. OUT holds the replies, the title and the written
+/// texts, in that order.
+#[no_mangle]
+pub extern "C" fn wongtty_take_events(h: u32) -> u32 {
+    with(h, 0, |t| {
+        let replies = t.take_reply_list();
+        let title = t.take_title();
+        let writes: Vec<_> = std::iter::from_fn(|| t.take_clipboard_write()).collect();
+        let reads: Vec<_> = std::iter::from_fn(|| t.take_clipboard_read()).collect();
+        let mut words = vec![
+            t.take_bells(),
+            t.take_resets(),
+            t.modes(),
+            u32::from(t.kitty_flags()),
+            replies.len() as u32,
+            title.as_ref().map_or(u32::MAX, |s| s.len() as u32),
+            writes.len() as u32,
+            reads.len() as u32,
+        ];
+        words.extend(replies.iter().map(|r| r.len() as u32));
+        let mut bytes = replies.concat();
+        bytes.extend_from_slice(title.as_deref().unwrap_or_default().as_bytes());
+        for (clipboard, text) in &writes {
+            words.extend([u32::from(selection_byte(*clipboard)), text.len() as u32]);
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        words.extend(reads.iter().map(|&c| u32::from(selection_byte(c))));
+        set_out(bytes);
+        let n = words.len() as u32;
+        OUT32.with_borrow_mut(|out| *out = words);
+        n
     })
 }
 
