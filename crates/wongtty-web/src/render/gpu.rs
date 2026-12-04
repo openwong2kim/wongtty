@@ -4,7 +4,9 @@
 //! so the page keeps one, on an `OffscreenCanvas` when the browser has one with WebGL2, else on a canvas that is
 //! never attached. A pane draws its whole picture into it at its own size and hands the result to its own canvas
 //! on the page, which keeps the last frame without redrawing. Programs, buffers and atlas textures exist once; a
-//! pane keeps only its vertex data.
+//! pane keeps only its vertex data. A transferred frame is the whole surface, so the surface takes each pane's size;
+//! a copy reads only the pane's part, so there the surface keeps the largest size panes drew at, and panes of
+//! different sizes drawing in turn do not reallocate it for every frame.
 //!
 //! On a GPU, the frame is handed over without a copy: `transferToImageBitmap` on the `OffscreenCanvas` and
 //! `transferFromImageBitmap` into the pane's `bitmaprenderer` canvas ([`Present`]). Against `drawImage` into a 2D
@@ -587,24 +589,38 @@ impl Gpu {
         let region = frame
             .region
             .map(|[x, y, w, h]| [x as i32, (frame.height - y - h) as i32, w as i32, h as i32]);
-        match region {
-            // The region is a frame of its own: the pane's picture, shifted so the region is all that is drawn
-            Some([x, y, w, h]) if transfer => {
-                self.surface.set_size(w as u32, h as u32);
-                self.gl.viewport(-x, -y, width, height);
+        let scissor = if transfer {
+            match region {
+                // The region is a frame of its own: the pane's picture, shifted so the region is all that is drawn
+                Some([x, y, w, h]) => {
+                    self.surface.set_size(w as u32, h as u32);
+                    self.gl.viewport(-x, -y, width, height);
+                }
+                None => {
+                    self.surface.set_size(width as u32, height as u32);
+                    self.gl.viewport(0, 0, width, height);
+                }
             }
-            _ => {
-                self.surface.set_size(width as u32, height as u32);
-                self.gl.viewport(0, 0, width, height);
-            }
-        }
+            None
+        } else {
+            // The copy reads a part of the surface, so the surface only grows: panes of other sizes drawing in turn
+            // would otherwise reallocate it for nearly every frame. The pane's picture takes its top left corner,
+            // and the part it draws is cleared first, as a new buffer would be.
+            let (w, h) = self.surface.size();
+            self.surface
+                .set_size(w.max(width as u32), h.max(height as u32));
+            let top = self.surface.size().1 as i32 - height;
+            self.gl.viewport(0, top, width, height);
+            Some(region.map_or([0, top, width, height], |[x, y, w, h]| [x, top + y, w, h]))
+        };
         let Some(programs) = self.programs.take() else {
             return false;
         };
-        let scissor = region.filter(|_| !transfer);
         if let Some([x, y, w, h]) = scissor {
             self.gl.enable(Gl::SCISSOR_TEST);
             self.gl.scissor(x, y, w, h);
+            self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            self.gl.clear(Gl::COLOR_BUFFER_BIT);
         }
         programs.rect.draw_backgrounds(&self.gl, frame.rects);
         if let Some(atlas) = frame.glyphs.atlas().cloned() {
@@ -645,18 +661,15 @@ impl Gpu {
         };
         // The frame replaces the canvas's last one
         let _ = ctx.set_global_composite_operation("copy");
-        let _ = match (&self.surface, frame.region) {
-            (Surface::Offscreen(canvas), None) => {
-                ctx.draw_image_with_offscreen_canvas(canvas, 0.0, 0.0)
-            }
-            (Surface::Element(canvas), None) => {
-                ctx.draw_image_with_html_canvas_element(canvas, 0.0, 0.0)
-            }
-            (Surface::Offscreen(canvas), Some([x, y, w, h])) => ctx
+        let [x, y, w, h] = frame
+            .region
+            .unwrap_or([0.0, 0.0, frame.width, frame.height]);
+        let _ = match &self.surface {
+            Surface::Offscreen(canvas) => ctx
                 .draw_image_with_offscreen_canvas_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
                     canvas, x, y, w, h, 0.0, 0.0, w, h,
                 ),
-            (Surface::Element(canvas), Some([x, y, w, h])) => ctx
+            Surface::Element(canvas) => ctx
                 .draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
                     canvas, x, y, w, h, 0.0, 0.0, w, h,
                 ),
