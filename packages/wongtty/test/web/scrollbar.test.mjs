@@ -184,6 +184,111 @@ test('the scrollbar next to xterm.js', { timeout: 120000 }, async (t) => {
       assert.deepEqual(r.after, ['xterm-visible xterm-scrollbar xterm-vertical', 'xterm-invisible xterm-scrollbar xterm-vertical xterm-fade'], 'it fades 500 ms after the last scroll');
     });
 
+    await t.test('past the slider clamp a streamed line writes no slider style, and a scroll or drag writes at once', async () => {
+      await setup();
+      await page.evaluate(async () => {
+        // Just past the clamp, where one line moves the slider by more than half a pixel at the old position.
+        window.show(0);
+        await window.lines(80);
+        await window.frames();
+      });
+      await page.mouse.move(700, 600);
+      await wait(700);
+      await page.evaluate(() => {
+        const [ox] = window.made;
+        const bar = ox.element.querySelector('.xterm-scrollbar.xterm-vertical');
+        const slider = bar.querySelector(':scope > .xterm-slider');
+        const names = new Map([[bar.style, 'bar'], [slider.style, 'slider']]);
+        const log = { writes: [], moves: [], setProperty: CSSStyleDeclaration.prototype.setProperty, slider };
+        CSSStyleDeclaration.prototype.setProperty = function (name, ...rest) {
+          if (names.has(this)) log.writes.push(`${names.get(this)} ${name}`);
+          return log.setProperty.call(this, name, ...rest);
+        };
+        // After the bar's own listener on the captured slider: what a move wrote before any frame.
+        log.onMove = () => log.moves.push([slider.style.top, log.writes.splice(0)]);
+        window.addEventListener('pointermove', log.onMove);
+        window.sliderLog = log;
+      });
+      try {
+        const r = await page.evaluate(async () => {
+          const [ox] = window.made;
+          const log = window.sliderLog;
+          const out = { height: log.slider.style.height, perLine: [] };
+          for (let i = 0; i < 10; i++) {
+            await new Promise((resolve) => ox.write(`more ${i}\r\n`, resolve));
+            await window.frames(1);
+            out.perLine.push(log.writes.splice(0));
+          }
+          const top = log.slider.style.top;
+          ox.scrollLines(-10);
+          await window.frames(1);
+          out.scroll = { writes: log.writes.splice(0), moved: log.slider.style.top !== top };
+          return out;
+        });
+        // Before, each line rendered the grown scroll height at the old position, then the new position: the slider
+        // went up a pixel and back, two writes a frame. Past the clamp the bar ends each frame where it was.
+        assert.equal(r.height, '20px', 'past the clamp');
+        assert.deepEqual(r.perLine, Array(10).fill([]), 'slider style writes per streamed line');
+        assert.deepEqual(r.scroll, { writes: ['slider top'], moved: true }, 'a scroll moves the slider in the frame that draws it');
+        const s = await page.evaluate(() => {
+          const r = window.sliderLog.slider.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2, top: window.sliderLog.slider.style.top };
+        });
+        await page.mouse.move(s.x, s.y);
+        await page.mouse.down();
+        await page.mouse.move(s.x, s.y - 40);
+        await page.mouse.up();
+        const moves = await page.evaluate(() => window.sliderLog.moves.splice(0));
+        const dragged = moves.at(-1);
+        assert.ok(dragged && dragged[0] !== s.top && dragged[1].includes('slider top'), `a drag writes the slider in its pointer event: ${JSON.stringify(moves)}`);
+      } finally {
+        await page.evaluate(() => {
+          const log = window.sliderLog;
+          CSSStyleDeclaration.prototype.setProperty = log.setProperty;
+          window.removeEventListener('pointermove', log.onMove);
+        });
+        await page.mouse.move(700, 600);
+      }
+    });
+
+    await t.test('after each frame the bar matches xterm.js, from no scrollback past the slider clamp, fading and revealed', async () => {
+      await setup();
+      await page.mouse.move(700, 600);
+      const steps = [
+        ['no scrollback', ''], ['3 lines, not needed', 3], ['13 lines, needed', 10], ['43 lines, before the clamp', 30],
+        ['243 lines, past the clamp', 200], ['scrolled up', -3], ['scrolled to the bottom', 'bottom'],
+      ];
+      const heights = [];
+      for (const [name, step] of steps) {
+        await page.evaluate(async (x) => {
+          window.show(-1);
+          if (typeof x === 'number' && x > 0) await window.lines(x);
+          else if (x === 'bottom') for (const term of window.made) term.scrollToBottom();
+          else if (typeof x === 'number') for (const term of window.made) term.scrollLines(x);
+          await window.frames();
+        }, step);
+        await wait(50);
+        let [ox, xt] = await bars();
+        assert.deepEqual(ox, xt, `${name}, shown`);
+        await wait(650);
+        [ox, xt] = await bars();
+        assert.deepEqual(ox, xt, `${name}, faded`);
+        heights.push(ox.slider[5]);
+      }
+      assert.notEqual(heights[3], '20px', 'before the clamp');
+      assert.equal(heights[4], '20px', 'past the clamp');
+      for (let i = 0; i < 5; i++) {
+        await page.evaluate(async (n) => {
+          await window.write(`more ${n}\r\n`);
+          await window.frames(1);
+        }, i);
+        await wait(50);
+        const [ox, xt] = await bars();
+        assert.deepEqual(ox, xt, `streamed line ${i}, revealed`);
+        assert.match(ox.bar[0], /xterm-visible/);
+      }
+    });
+
     await t.test('the alternate screen has no scrollback: the bar is not needed, like xterm.js', async () => {
       await setup();
       await page.evaluate(async () => {
