@@ -122,6 +122,68 @@ test('the scrollbar next to xterm.js', { timeout: 120000 }, async (t) => {
       assert.deepEqual(await classes(), [FADED, FADED], 'and it fades 500 ms later');
     });
 
+    await t.test('a frame writes only the bar styles that changed, and scrolling every frame keeps one hide timer', async () => {
+      await setup();
+      await page.evaluate(async () => {
+        window.show(0);
+        await window.lines(100);
+        await window.frames();
+      });
+      await wait(700);
+      const r = await page.evaluate(async () => {
+        const [ox] = window.made;
+        const bar = ox.element.querySelector('.xterm-scrollbar.xterm-vertical');
+        const names = new Map([[bar.style, 'bar'], [bar.querySelector(':scope > .xterm-slider').style, 'slider']]);
+        const writes = [];
+        const setProperty = CSSStyleDeclaration.prototype.setProperty;
+        CSSStyleDeclaration.prototype.setProperty = function (name, ...rest) {
+          if (names.has(this)) writes.push(`${names.get(this)} ${name}`);
+          return setProperty.call(this, name, ...rest);
+        };
+        const setTimeout = window.setTimeout;
+        let hideTimers = 0;
+        window.setTimeout = function (f, ms, ...rest) {
+          if (ms === 500) hideTimers++;
+          return setTimeout.call(this, f, ms, ...rest);
+        };
+        const out = {};
+        try {
+          await window.frames();
+          out.idle = writes.splice(0);
+          ox.scrollLines(-10);
+          await window.frames();
+          out.scrolled = writes.splice(0);
+          ox.scrollToBottom();
+          for (let i = 0; i < 20; i++) {
+            await new Promise((resolve) => ox.write(`more ${i}\r\n`, resolve));
+            await window.frames(1);
+          }
+          out.streamed = writes.splice(0);
+          out.hideTimers = hideTimers;
+        } finally {
+          CSSStyleDeclaration.prototype.setProperty = setProperty;
+          window.setTimeout = setTimeout;
+        }
+        out.after = [];
+        for (const ms of [200, 600]) {
+          await new Promise((resolve) => setTimeout(resolve, ms));
+          out.after.push(bar.className);
+        }
+        return out;
+      });
+      // One check, so a failure shows the style writes and the hide timers together. Before, every render wrote all
+      // seven styles and set a 500 ms timer (41 of each here while streaming). Now idle frames write nothing, a scroll
+      // moves the slider only, and one timer waits for the moved deadline (a second when the first fires before it).
+      assert.deepEqual({
+        idle: r.idle,
+        scrolled: r.scrolled,
+        barWritesWhileStreaming: r.streamed.filter((w) => !w.startsWith('slider ')),
+        hideTimers: r.hideTimers >= 1 && r.hideTimers <= 2 ? '1 or 2' : r.hideTimers,
+      }, { idle: [], scrolled: ['slider top'], barWritesWhileStreaming: [], hideTimers: '1 or 2' });
+      assert.ok(r.streamed.length > 0, 'the stream moved the slider');
+      assert.deepEqual(r.after, ['xterm-visible xterm-scrollbar xterm-vertical', 'xterm-invisible xterm-scrollbar xterm-vertical xterm-fade'], 'it fades 500 ms after the last scroll');
+    });
+
     await t.test('the alternate screen has no scrollback: the bar is not needed, like xterm.js', async () => {
       await setup();
       await page.evaluate(async () => {

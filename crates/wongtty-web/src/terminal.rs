@@ -592,13 +592,17 @@ impl Shared {
         if events.resets > 0 {
             crate::image::full_reset(self);
         }
-        let write: Option<Function> = get(&clipboard, "write").dyn_into().ok();
-        for w in events.clipboard_writes {
-            if let Some(write) = &write {
-                if let Err(error) =
-                    write.call2(&clipboard, &w.text.into(), &w.selection.to_string().into())
-                {
-                    web_sys::console::error_1(&error);
+        // Looked up only for a write: without the option, `clipboard` is undefined and the lookup throws, on every
+        // parsed write.
+        if !events.clipboard_writes.is_empty() {
+            let write: Option<Function> = get(&clipboard, "write").dyn_into().ok();
+            for w in events.clipboard_writes {
+                if let Some(write) = &write {
+                    if let Err(error) =
+                        write.call2(&clipboard, &w.text.into(), &w.selection.to_string().into())
+                    {
+                        web_sys::console::error_1(&error);
+                    }
                 }
             }
         }
