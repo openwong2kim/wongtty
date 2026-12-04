@@ -543,6 +543,15 @@ impl Inner {
 
     /// `Scrollable._setState` and `SmoothScrollableElement._handleScroll`; false when nothing changed.
     fn set_scroll(&mut self, scroll: Scroll) -> bool {
+        let changed = self.apply_scroll(scroll);
+        if changed {
+            self.render();
+        }
+        changed
+    }
+
+    /// [`Self::set_scroll`] without the render, so a sync that changes the sizes and then the position renders once.
+    fn apply_scroll(&mut self, scroll: Scroll) -> bool {
         if scroll == self.scroll {
             return false;
         }
@@ -558,7 +567,6 @@ impl Inner {
             }
         }
         self.reveal();
-        self.render();
         true
     }
 
@@ -596,15 +604,19 @@ impl Inner {
         self.ydisp = ydisp;
         let scroll_height = cell_height * f64::from(lines);
         let dims = Scroll::new(dimensions.css_canvas.height, scroll_height, self.scroll.top);
-        self.set_scroll(dims);
+        self.apply_scroll(dims);
         if Some(ydisp) != self.latest_ydisp {
             let top = f64::from(ydisp) * cell_height;
-            self.set_scroll(Scroll::new(
+            self.apply_scroll(Scroll::new(
                 self.scroll.height,
                 self.scroll.scroll_height,
                 top,
             ));
         }
+        // xterm.js renders after each of the two steps. For a new line at the bottom that draws the grown scroll
+        // height at the old position, then the new position: the slider moves up and back within the task, two
+        // writes a frame that are never painted. One render after both writes only where the frame ends.
+        self.render();
     }
 
     /// `AbstractScrollbar.render` with `VerticalScrollbar._renderDomNode` and `_updateSlider`.
