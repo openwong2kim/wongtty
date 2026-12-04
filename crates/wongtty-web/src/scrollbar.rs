@@ -29,7 +29,7 @@ use crate::options::option;
 use crate::render::color::{css_to_color, js_round, opacity, Color};
 use crate::render::Dimensions;
 use crate::terminal::Shared;
-use crate::timer::Timeout;
+use crate::timer::{self, Timeout};
 
 /// xterm.js `ViewportConstants.DEFAULT_SCROLL_BAR_WIDTH`.
 const DEFAULT_WIDTH: f64 = 14.0;
@@ -122,6 +122,16 @@ impl State {
     }
 }
 
+/// The sizes `render` last wrote. Like the `FastDomNode`s xterm.js renders through, a style is written only when its
+/// value changed: a frame that only scrolls moves the slider and writes nothing else.
+#[derive(Clone, Copy)]
+struct Rendered {
+    bar_width: f64,
+    bar_height: f64,
+    slider_top: f64,
+    slider_height: f64,
+}
+
 /// `ScrollState` of the vertical axis: what the scroll position is clamped to.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Scroll {
@@ -168,6 +178,8 @@ struct Inner {
     scroll: Scroll,
     state: State,
     should_render: bool,
+    /// `None` until the first render, which also writes the bar's fixed `right` and `top`.
+    rendered: Option<Rendered>,
     /// `showScrollbar: false` (`ScrollbarVisibility.HIDDEN`): the bar is never shown.
     hidden: bool,
     should_be_visible: bool,
@@ -175,6 +187,8 @@ struct Inner {
     is_visible: bool,
     reveal_timer: Option<Timeout>,
     hide_timer: Option<Timeout>,
+    /// When the bar hides ([`timer::now`] time): each reveal moves it, and the one hide timer waits until then.
+    hide_at: f64,
     mouse_over: bool,
     drag: Option<Drag>,
     cell_height: f64,
@@ -258,12 +272,14 @@ impl Scrollbar {
                     ..State::default()
                 },
                 should_render: true,
+                rendered: None,
                 hidden: false,
                 should_be_visible: false,
                 is_needed: false,
                 is_visible: false,
                 reveal_timer: None,
                 hide_timer: None,
+                hide_at: 0.0,
                 mouse_over: false,
                 drag: None,
                 cell_height: 0.0,
@@ -597,28 +613,62 @@ impl Inner {
             return;
         }
         self.should_render = false;
+        let next = Rendered {
+            bar_width: self.state.scrollbar_size,
+            bar_height: self.state.available_size,
+            slider_top: self.state.slider_position,
+            slider_height: self.state.slider_size,
+        };
+        let last = self.rendered.replace(next);
+        let changed =
+            |value: fn(&Rendered) -> f64| last.is_none_or(|last| value(&last) != value(&next));
         let bar = self.bar.style();
-        let _ = bar.set_property("width", &px(self.state.scrollbar_size));
-        let _ = bar.set_property("height", &px(self.state.available_size));
-        let _ = bar.set_property("right", "0px");
-        let _ = bar.set_property("top", "0px");
+        if changed(|r| r.bar_width) {
+            let _ = bar.set_property("width", &px(next.bar_width));
+        }
+        if changed(|r| r.bar_height) {
+            let _ = bar.set_property("height", &px(next.bar_height));
+        }
+        if last.is_none() {
+            let _ = bar.set_property("right", "0px");
+            let _ = bar.set_property("top", "0px");
+        }
         let slider = self.slider.style();
-        let _ = slider.set_property("top", &px(self.state.slider_position));
-        let _ = slider.set_property("height", &px(self.state.slider_size));
+        if changed(|r| r.slider_top) {
+            let _ = slider.set_property("top", &px(next.slider_top));
+        }
+        if changed(|r| r.slider_height) {
+            let _ = slider.set_property("height", &px(next.slider_height));
+        }
     }
 
-    /// `SmoothScrollableElement._reveal`.
+    /// `SmoothScrollableElement._reveal`: the bar hides `HIDE_TIMEOUT_MS` after the last reveal. xterm.js cancels and
+    /// sets a timer each time; here the deadline moves and one timer waits for it, so a scroll every frame does not
+    /// clear and set a timer every frame.
     fn reveal(&mut self) {
         self.set_should_be_visible(true);
         if !self.mouse_over && self.drag.is_none() {
-            let this = self.this.clone();
-            self.hide_timer = Some(Timeout::new(HIDE_TIMEOUT_MS, move || {
-                with_inner(&this, |inner| {
-                    inner.hide_timer = None;
-                    inner.hide();
-                });
-            }));
+            self.hide_at = timer::now() + f64::from(HIDE_TIMEOUT_MS);
+            if self.hide_timer.is_none() {
+                self.wait_to_hide(HIDE_TIMEOUT_MS);
+            }
         }
+    }
+
+    /// Hides after `ms`, or waits again if a reveal moved the deadline meanwhile.
+    fn wait_to_hide(&mut self, ms: i32) {
+        let this = self.this.clone();
+        self.hide_timer = Some(Timeout::new(ms, move || {
+            with_inner(&this, |inner| {
+                inner.hide_timer = None;
+                let left = (inner.hide_at - timer::now()).ceil();
+                if left > 0.0 {
+                    inner.wait_to_hide(left as i32);
+                } else {
+                    inner.hide();
+                }
+            });
+        }));
     }
 
     /// `SmoothScrollableElement._hide`.

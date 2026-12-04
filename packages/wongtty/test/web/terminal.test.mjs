@@ -110,6 +110,24 @@ test('OSC 52 goes through the clipboard option, and nowhere without it', async (
   t.dispose();
 });
 
+test('writes without the clipboard option look nothing up on the missing clipboard', async () => {
+  const t = new m.Terminal();
+  const get = Reflect.get;
+  // Reflect.get throws on a target that is not an object; the glue catches it, at a cost, on every parsed write.
+  let throwing = 0;
+  Reflect.get = function (target, ...rest) {
+    if (target === null || (typeof target !== 'object' && typeof target !== 'function')) throwing++;
+    return get.call(this, target, ...rest);
+  };
+  try {
+    for (let i = 0; i < 10; i++) await write(t, `line ${i}\r\n`);
+  } finally {
+    Reflect.get = get;
+  }
+  assert.equal(throwing, 0);
+  t.dispose();
+});
+
 test('a string write split inside a surrogate pair keeps the high half for the next write', async () => {
   const t = new m.Terminal({ cols: 10, rows: 2 });
   t.write('a\ud83d');
